@@ -13,7 +13,9 @@ WORK_ROOT=os.getenv('CODE_RUNNER_WORK_ROOT','').strip()
 WORKERS=max(1,min(4,int(os.getenv('CODE_RUNNER_WORKERS','1'))))
 POLL_SECONDS=max(.3,min(5,float(os.getenv('CODE_RUNNER_QUEUE_POLL_SECONDS','.7'))))
 RUNNER_NAME=os.getenv('CODE_RUNNER_NAME',platform.node() or 'windows-runner')[:80]
-ALL_CAPABILITIES=('c','c++','java','python','php','android')
+LEGACY_CAPABILITIES=('c','c++','java','python','php','android')
+WEB_LAB_CAPABILITIES=('nodejs','sql') if os.getenv('CODE_RUNNER_WEB_LAB')=='1' else ()
+ALL_CAPABILITIES=LEGACY_CAPABILITIES+WEB_LAB_CAPABILITIES
 CAPABILITIES=tuple(dict.fromkeys(
     item.strip().lower() for item in os.getenv('CODE_RUNNER_CAPABILITIES',','.join(ALL_CAPABILITIES)).split(',')
     if item.strip().lower() in ALL_CAPABILITIES
@@ -75,6 +77,9 @@ def execute_with_docker(language,source,stdin_text):
 def execute(language,source,stdin_text):
     if language not in CAPABILITIES:raise RuntimeError(f'{language} is not enabled on this worker.')
     if language=='android':return build_android_apk(source)
+    if language in ('nodejs','sql'):
+        from web_lab_worker import execute_web_lab
+        return execute_web_lab(language,source)
     if BACKEND=='docker':return execute_with_docker(language,source,stdin_text)
     if BACKEND!='piston':raise RuntimeError('CODE_RUNNER_BACKEND must be piston or docker.')
     filenames={'c':'main.c','c++':'main.cpp','java':'Main.java','python':'main.py','php':'main.php'}

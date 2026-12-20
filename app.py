@@ -30,6 +30,7 @@ from exam_integrity_v185 import validate_seb_config_hash, security_event_weight,
 from exam_ai_proctor_v186 import count_faces_in_jpeg, score_exam_outliers, ai_proctor_dependencies, detect_phone_in_jpeg
 from practical_core import parse_roster_bytes, parse_experiment_bytes, parse_experiment_text, normalize_experiment_sequence, normalize_experiment_code, practical_scan_auto_match, extract_practical_scan_fields
 from ai_curriculum import ai_status, analyze_syllabus, extract_upload_text, generate_questions, generate_subject_context_questions, generate_placement_questions, AIProviderError
+from web_lab_catalog import SECTIONS as WEB_LAB_SECTIONS, CATALOG as WEB_LAB_CATALOG, catalog_for, validate_project
 from public_content import PUBLIC_GUIDES, discover_public_updates, get_public_guide, public_update_by_slug, related_updates, public_sitemap_paths
 
 RESOURCE_DIR=Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
@@ -119,6 +120,8 @@ CODE_EDITOR_LANGUAGES={
     'python':{'label':'Python','runner':'python','filename':'main.py'},
     'php':{'label':'PHP','runner':'php','filename':'main.php'},
 }
+WEB_LAB_LANGUAGES={key:{'label':WEB_LAB_SECTIONS[key],'runner':key} for key in ('nodejs','sql')}
+PRACTICE_LANGUAGES={**CODE_EDITOR_LANGUAGES,**WEB_LAB_LANGUAGES}
 MOCK_DRIVE_SECTIONS={
     'verbal': 'Verbal Ability',
     'reasoning': 'Logical Reasoning and Aptitude',
@@ -2652,8 +2655,11 @@ def exam_access_for_student(s,student_id,exam):
         # question-based duration and remain available like regular exams.
     if start and now<start:
         return False,f'Scheduled for {start.strftime("%d %b, %I:%M %p")}',matched
-    if end and now>=end:
-        return False,'Exam window closed',matched
+    if end and now>end:
+        existing=get_attempt(s,student_id,exam.id)
+        held=s.scalar(select(ExamProctorSummary).where(ExamProctorSummary.attempt_id==existing.id)) if existing and existing.status=='in_progress' else None
+        permitted_extension=bool(existing and held and (held.device_halt_at or int(held.device_pause_seconds or 0)>0) and now_dt()<parse_dt(existing.end_at))
+        if not permitted_extension:return False,'Exam window closed',matched
     if security and security.strict_start_window and start:
         attempt=get_attempt(s,student_id,exam.id)
         grace=max(0,int(security.start_grace_minutes or 0))
@@ -4074,25 +4080,28 @@ def reconcile_expired_exam_attempts(s, exam_id):
     ).order_by(Attempt.id)).all()
     expired=0
     for attempt in open_attempts:
+        if _active_device_hold(s,attempt):
+            continue
         try:
             deadline=parse_dt(attempt.end_at)
-            # An exam's scheduled end is a hard stop, even if an AI device
-            # alert has paused this attempt. A hold must not keep a finished
-            # exam indefinitely in progress or block faculty settings.
+            # The scheduled window may have been shortened since the attempt
+            # was created. Respect whichever deadline is earlier.
             window=resolved_exam_window_for_student(s,attempt.student_id,exam)
             scheduled_end=window.get('end')
             if scheduled_end:
                 if scheduled_end.tzinfo is None:
                     scheduled_end=scheduled_end.replace(tzinfo=DISPLAY_TZ)
+                summary=s.scalar(select(ExamProctorSummary).where(ExamProctorSummary.attempt_id==attempt.id))
+                if summary and summary.device_pause_seconds:
+                    scheduled_end+=timedelta(seconds=int(summary.device_pause_seconds))
                 deadline=min(deadline,scheduled_end)
         except (TypeError,ValueError,OverflowError) as exc:
             app.logger.warning('Invalid exam deadline for attempt %s: %s',attempt.id,exc)
             continue
         if checked_at < deadline:continue
         try:
-            # Device holds do not exempt an attempt from its final deadline.
-            # The existing finalizer saves scores, submission diagnostics and
-            # practical marks, so students need not revisit their exam page.
+            # Existing submission pathway recalculates scores, records a
+            # reason, and synchronizes the practical assessment (if relevant).
             finalize_attempt(s,attempt,'TIME_EXPIRED')
             expired+=1
         except Exception:
@@ -8836,7 +8845,7 @@ def exam_integrity_dashboard(exam_id):
     for index,row in enumerate(rows):
         summary=summaries.get(row['attempt'].id)
         row['camera']=summary
-        row['device_halt']=bool(row['attempt'].status=='in_progress' and summary and summary.device_halt_at)
+        row['device_halt']=bool(summary and summary.device_halt_at)
         row['camera_flags']=flag_map.get(row['attempt'].id,[])[:5]
         row['ml_signal']='Off' if not ml_enabled else 'Collecting baseline'
         if row['attempt'].status=='submitted':
@@ -10151,6 +10160,19 @@ def student_code_editor():
             if r['experiment'].code_language in CODE_EDITOR_LANGUAGES]
     return render_template('code_editor.html',languages=CODE_EDITOR_LANGUAGES,code_experiments=mapped)
 
+@app.route('/student/web-technology-lab/<section>')
+@student_required
+def student_web_technology_lab(section):
+    if section not in WEB_LAB_SECTIONS:abort(404)
+    s=DB();student=s.get(Student,int(web_session['user_id']))
+    assigned=[]
+    for row in practical_marks_rows_for_student(s,student):
+        e=row['experiment']; number=str(e.experiment_no).strip()
+        if e.code_language==section and number.isdigit() and int(number) in WEB_LAB_CATALOG and WEB_LAB_CATALOG[int(number)][0]==section:
+            assigned.append({'id':e.id,'number':int(number),'label':f"{row['register'].subject} — {number} — {e.title}"})
+    assigned.sort(key=lambda a:(a['number'],a['label'],a['id']))
+    return render_template('web_technology_lab.html',section=section,label=WEB_LAB_SECTIONS[section],catalog=catalog_for(section),assigned=assigned,sections=WEB_LAB_SECTIONS)
+
 @app.route('/student/android-studio')
 @student_required
 def student_android_lab():
@@ -10165,7 +10187,11 @@ def practical_code_language_update(register_id,experiment_id):
     experiment=s.get(PracticalExperiment,experiment_id)
     if not experiment or experiment.register_id!=register.id:abort(404)
     selected=(request.form.get('code_language') or '').strip().lower()
-    if selected and selected not in CODE_EDITOR_LANGUAGES:abort(400)
+    if selected and selected not in PRACTICE_LANGUAGES and selected not in WEB_LAB_SECTIONS:abort(400)
+    if selected in WEB_LAB_SECTIONS:
+        number=str(experiment.experiment_no).strip()
+        if not number.isdigit() or int(number) not in WEB_LAB_CATALOG or WEB_LAB_CATALOG[int(number)][0]!=selected:
+            abort(400,'Choose Node.js for experiments 1–5, SQL for experiment 6, or Web Components for experiments 7–12.')
     experiment.code_language=selected
     register.updated_at=now_iso()
     audit_event(s,'practical_code_language_updated','practical_experiment',experiment.id,
@@ -10324,11 +10350,12 @@ def code_runner_api_claim():
     """Atomically lease one queued job to an authenticated remote runner."""
     s=DB();claim_token=secrets.token_urlsafe(32)
     try:
-        known_capabilities={'c','c++','java','python','php','android'}
+        legacy_capabilities={'c','c++','java','python','php','android'}
+        known_capabilities=legacy_capabilities|set(WEB_LAB_LANGUAGES)
         advertised=request.headers.get('X-Runner-Capabilities','').strip()
         # Compatibility: workers from older packages did not advertise their
         # capabilities and historically supported every editor language.
-        capabilities={item.strip().lower() for item in advertised.split(',') if item.strip().lower() in known_capabilities} if advertised else known_capabilities
+        capabilities={item.strip().lower() for item in advertised.split(',') if item.strip().lower() in known_capabilities} if advertised else legacy_capabilities
         if not capabilities:return jsonify(error='Runner advertised no supported capabilities.'),400
         eligible_languages=set(capabilities)
         if 'c++' in eligible_languages:eligible_languages.add('cpp') # queued by older web releases
@@ -10408,7 +10435,10 @@ def student_code_editor_run():
                 return jsonify({'ok':False,'error':'The embedded editor is available only inside the active Technical section.'}),403
         # Validate before writing the job. Execution happens outside the web
         # process, so a class-wide burst cannot occupy Gunicorn workers.
-        cfg=CODE_EDITOR_LANGUAGES.get(language)
+        if language in WEB_LAB_LANGUAGES and payload.get('exam_id') is not None:
+            raise ValueError('Web Technology Lab is available outside active exams only.')
+        cfg=PRACTICE_LANGUAGES.get(language)
+        project=validate_project(source,language) if language in WEB_LAB_LANGUAGES else None
         if not cfg:raise ValueError('Choose a supported programming language.')
         selected_experiment_id=payload.get('practical_experiment_id')
         selected_experiment_id=int(selected_experiment_id) if str(selected_experiment_id or '').isdigit() else None
@@ -10418,6 +10448,8 @@ def student_code_editor_run():
             mapping=next((r for r in practical_marks_rows_for_student(s,student)
                           if r['experiment'].id==selected_experiment_id and r['experiment'].code_language==language),None)
             if not mapping:raise ValueError('This practical experiment is not assigned to you for the selected language.')
+            if project and str(mapping['experiment'].experiment_no).strip()!=str(project['experiment']):
+                raise ValueError('The project does not match the assigned experiment number.')
         if not source.strip():raise ValueError('Write some code before selecting Run.')
         if len(source.encode('utf-8'))>CODE_EDITOR_MAX_SOURCE_BYTES:raise ValueError('The source code is too large.')
         if len(stdin_text.encode('utf-8'))>CODE_EDITOR_MAX_STDIN_BYTES:raise ValueError('The program input is too large.')
@@ -10449,8 +10481,12 @@ def student_code_editor_practical_submit():
         student=s.get(Student,student_id)
         mapping=next((r for r in practical_marks_rows_for_student(s,student)
                       if r['experiment'].id==job.practical_experiment_id and
-                      CODE_EDITOR_LANGUAGES.get(r['experiment'].code_language,{}).get('runner')==job.language),None)
+                      PRACTICE_LANGUAGES.get(r['experiment'].code_language,{}).get('runner')==job.language),None)
         if not mapping:raise ValueError('The selected experiment is no longer assigned to you.')
+        if job.language in WEB_LAB_LANGUAGES:
+            project=validate_project(source,job.language)
+            if str(mapping['experiment'].experiment_no).strip()!=str(project['experiment']):
+                raise ValueError('The experiment assignment changed. Run the correct project again.')
         if s.scalar(select(PracticalCodeRunSubmission).where(PracticalCodeRunSubmission.job_id==job.id)):
             raise ValueError('This run was already submitted.')
         experiment=mapping['experiment']
