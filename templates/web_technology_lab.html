@@ -1,0 +1,16 @@
+{% extends 'base.html' %}
+{% block content %}
+<style>#web-tech-lab #lab-files button{overflow-wrap:anywhere;white-space:normal}#web-tech-lab .android-files button:disabled{opacity:.45;cursor:not-allowed}@media(max-width:720px){ #web-tech-lab .android-files{display:block}#web-tech-lab .android-files button{width:100%}}</style>
+<div class="page-head code-editor-heading"><h1>{{ label }} Lab</h1></div>
+<section class="card" id="web-tech-lab" data-section="{{ section }}" data-run-url="{{ url_for('student_code_editor_run') }}">
+  <div class="code-editor-toolbar" style="flex-wrap:wrap;gap:12px">
+    <label>Language<select id="lab-section"><option value="{{ url_for('student_code_editor') }}">Other languages</option>{% for key,name in sections.items() %}<option value="{{ url_for('student_web_technology_lab',section=key) }}" {% if key==section %}selected{% endif %}>{{ name }}</option>{% endfor %}<option value="{{ url_for('student_android_lab') }}">Android Studio</option></select></label>
+    <label style="flex:1;min-width:200px">Experiment list (optional)<select id="lab-assignment"><option value="">Practice only</option>{% for a in assigned %}<option value="{{ a.id }}">{{ a.label }}</option>{% endfor %}</select></label>
+    <div class="actions"><button type="button" class="btn secondary" id="lab-reset">Reset</button><button type="button" class="btn" id="lab-run">{% if section=='web' %}Run Preview{% else %}Run Code{% endif %}</button></div>
+  </div>
+  <div class="android-workspace" style="min-height:320px"><aside class="android-files"><strong>Project files</strong><div class="android-file-actions"><button type="button" id="lab-add">+ New file</button></div><div id="lab-files"></div><div class="android-selected-actions"><button type="button" id="lab-rename">Rename</button><button type="button" id="lab-delete">Delete</button></div><label style="display:block;margin:12px 4px 0;font-size:12px;color:#d0d5dd">Entry file<select id="lab-entry" style="width:100%;margin-top:5px;color:#101828;background:#fff;font-size:12px" aria-label="Entry file"></select></label></aside><div class="android-editor-pane"><div class="code-pane-title"><span id="lab-filename">Source</span><small id="lab-status">Ready</small></div><textarea id="lab-source" aria-label="Source code" spellcheck="false" autocomplete="off" style="min-height:320px;width:100%;font-family:monospace"></textarea></div></div>
+  <div class="android-result"><strong>{% if section=='web' %}Interactive browser preview{% else %}Output{% endif %}</strong>{% if section=='web' %}<iframe id="lab-preview" title="Isolated student preview" sandbox="allow-scripts" referrerpolicy="no-referrer" style="width:100%;height:300px;background:white;border:1px solid #aab"></iframe><button type="button" class="btn secondary" id="lab-download">Download HTML</button>{% else %}<pre id="lab-output" aria-live="polite" style="white-space:pre-wrap;overflow-wrap:anywhere">Run your project to see the output.</pre>{% endif %}</div>
+</section>
+<script type="application/json" id="lab-catalog">{{ catalog|tojson }}</script><script type="application/json" id="lab-assigned">{{ assigned|tojson }}</script>
+<script src="{{ url_for('static',filename='web_technology_lab.js') }}?v=3-project-files"></script>
+{% endblock %}
